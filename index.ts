@@ -3,11 +3,12 @@
  *
  * A job is a shell command that runs detached (own process group, nohup-like).
  * It survives the end of the pi session. Its output goes to a log file.
- * While a pi session is open, the extension tails each running job's log.
- * A new line that matches the job's alert regex becomes a message to the agent.
+ * Each job belongs to the pi session that started it (session id). That session shows it, tails its log,
+ * and gets its alerts. Other sessions see it only with /bg all, /bg list all, or bg_list {all: true}.
+ * A new line that matches the job's alert regex becomes a message to the owner's agent.
  *
  * Registry: ~/.pi/agent/bgjobs/jobs.json. Logs: ~/.pi/agent/bgjobs/<name>.log.
- * Tools: bg_start, bg_list, bg_tail, bg_stop. Command: /bg [view <name>|list|tail <name>|stop <name>].
+ * Tools: bg_start, bg_list, bg_tail, bg_stop. Command: /bg [all|view <name>|list [all]|tail <name>|stop <name>].
  * UI: a line above the editor; click it, press ctrl+shift+b, or run /bg to open the job window.
  * Undo: stop the jobs (bg_stop), delete this folder and ~/.pi/agent/bgjobs/.
  */
@@ -88,12 +89,11 @@ function readTail(file: string, maxBytes: number): { text: string; size: number 
 		return { text: `(cannot read ${file}: ${e.message})`, size: -1 };
 	}
 }
-const viewSource: ViewSource = { list: () => Object.values(load()), status: (j) => status(j as Job), readTail };
-function listText(): string {
-	const r = load();
-	const jobs = Object.values(r);
-	if (!jobs.length) return "0 jobs.";
-	return jobs
+function listText(keep: (j: Job) => boolean, total: number): string {
+	const jobs = Object.values(load()).filter(keep);
+	const head = `${jobs.length} of ${total} jobs.`;
+	if (!jobs.length) return head;
+	return head + "\n" + jobs
 		.map(
 			(j) =>
 				`${j.name}  ${status(j)}  pid ${j.pid}  since ${j.started}\n  cmd: ${j.command}\n  log: ${j.log}${j.alert ? `\n  alert: /${j.alert}/` : ""}\n  session: ${j.session ?? "any (no owner)"}`,
@@ -108,6 +108,14 @@ export default function bgjobs(pi: ExtensionAPI) {
 	let me: string | undefined; // this session's id, set at session_start
 	// A job alerts only its own session. A job with no owner (started before this field) alerts every session.
 	const mine = (j: Job) => !j.session || j.session === me;
+	// Shown here: own jobs and jobs with no owner. `all` shows every session's jobs.
+	const any = (_j: Job) => true;
+	const total = () => Object.keys(load()).length;
+	const source = (keep: (j: Job) => boolean): ViewSource => ({
+		list: () => Object.values(load()).filter(keep),
+		status: (j) => status(j as Job),
+		readTail,
+	});
 
 	function startJob(name: string, command: string, cwd: string, alert?: string, wake = true, session = me): string {
 		if (!/^[A-Za-z0-9_.-]+$/.test(name)) return `Bad name "${name}". Use letters, digits, _ . -`;
@@ -155,15 +163,15 @@ export default function bgjobs(pi: ExtensionAPI) {
 	// Job window (pattern of pi-multi-agent /workers): opened by a click on the widget line, ctrl+shift+b, or /bg.
 	// Outside the TUI it falls back to the select picker below.
 	let menuOpen = false;
-	async function menu(ctx: ExtensionContext, initial?: string) {
+	async function menu(ctx: ExtensionContext, initial?: string, all = false) {
 		if (menuOpen || !ctx.hasUI) return;
-		if (ctx.mode !== "tui") return picker(ctx);
+		if (ctx.mode !== "tui") return picker(ctx, all);
 		menuOpen = true;
 		let current = initial;
 		try {
 			while (true) {
 				const a = await ctx.ui.custom<ViewerAction>((tui, theme, keybindings, done) =>
-					createJobViewer(viewSource, current, tui, theme as any, keybindings as any, done),
+					createJobViewer(source(all ? any : mine), current, tui, theme as any, keybindings as any, done),
 				);
 				if (!a || a.action === "close") return;
 				current = a.name;
@@ -194,12 +202,12 @@ export default function bgjobs(pi: ExtensionAPI) {
 	}
 
 	// Select-dialog picker: fallback for RPC mode (no custom components).
-	async function picker(ctx: ExtensionContext) {
+	async function picker(ctx: ExtensionContext, all = false) {
 		if (menuOpen) return;
 		menuOpen = true;
 		try {
 			const r = load();
-			const jobs = Object.values(r).sort((a, b) => Number(alive(b.pid)) - Number(alive(a.pid)) || b.started.localeCompare(a.started));
+			const jobs = Object.values(r).filter(all ? any : mine).sort((a, b) => Number(alive(b.pid)) - Number(alive(a.pid)) || b.started.localeCompare(a.started));
 			if (!jobs.length) return ctx.ui.notify("0 jobs.", "info");
 			const label = (j: Job) => `${j.name}  [${status(j)}]  pid ${j.pid}`;
 			const pick = await ctx.ui.select("Background jobs", jobs.map(label));
@@ -241,14 +249,14 @@ export default function bgjobs(pi: ExtensionAPI) {
 		let running = 0;
 		const names: string[] = [];
 		for (const j of Object.values(r)) {
+			// Another session's job: do not count it, do not read its log, do not alert, do not mark its exit.
+			// The owner marks the exit, so the owner still gets the exit alert later.
+			if (!mine(j)) continue;
 			const up = alive(j.pid);
 			if (up) {
 				running++;
 				names.push(j.name);
 			}
-			// Another session's job: do not read its log, do not alert, do not mark its exit.
-			// The owner marks the exit, so the owner still gets the exit alert later.
-			if (!mine(j)) continue;
 			let size: number;
 			try {
 				size = fs.statSync(j.log).size;
@@ -355,10 +363,13 @@ export default function bgjobs(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "bg_list",
 		label: "List background jobs",
-		description: "List background jobs started with bg_start: name, state, pid, command, log, alert regex.",
-		parameters: Type.Object({}),
-		async execute() {
-			return text(listText());
+		description:
+			"List background jobs of this session (and jobs with no owner): name, state, pid, command, log, alert regex, owner session. all=true lists every session's jobs.",
+		parameters: Type.Object({
+			all: Type.Optional(Type.Boolean({ description: "List jobs of every session. Default false" })),
+		}),
+		async execute(_id, p) {
+			return text(listText(p.all ? any : mine, total()));
 		},
 	});
 	pi.registerTool({
@@ -391,16 +402,19 @@ export default function bgjobs(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("bg", {
-		description: "Background jobs: /bg (window) | /bg view <name> | /bg list | /bg tail <name> | /bg stop <name>",
+		description:
+			"Background jobs of this session: /bg (window) | /bg all (every session) | /bg view <name> | /bg list [all] | /bg tail <name> | /bg stop <name>",
 		handler: async (args, ctx) => {
 			const [sub, name] = (args ?? "").trim().split(/\s+/);
 			let out: string;
 			if (!sub || sub === "menu") return menu(ctx);
-			if (sub === "view" && name) return menu(ctx, name);
-			if (sub === "list") out = listText();
+			if (sub === "all") return menu(ctx, undefined, true);
+			// An explicit name opens the job even if another session owns it.
+			if (sub === "view" && name) return menu(ctx, name, !!load()[name] && !mine(load()[name]));
+			if (sub === "list") out = listText(name === "all" ? any : mine, total());
 			else if (sub === "tail" && name) out = tail(load()[name]?.log ?? "", 30);
 			else if (sub === "stop" && name) out = stopJob(name);
-			else out = "Usage: /bg (window) | /bg view <name> | /bg list | /bg tail <name> | /bg stop <name>";
+			else out = "Usage: /bg (window) | /bg all | /bg view <name> | /bg list [all] | /bg tail <name> | /bg stop <name>";
 			ctx.ui.notify(out, "info");
 		},
 	});
