@@ -25,6 +25,10 @@ Or copy this folder to `~/.pi/agent/extensions/bgjobs/` and run `/reload`.
 - A new line that matches `alert` is sent to the agent. With `wake: true`, it starts a turn when the agent is idle.
 - When a job exits by itself, the agent gets its last 5 lines.
 - The first read in a session starts at the end of each log. Old lines do not alert again.
+- A job alerts only the session that started it (`session` = pi session id). Other sessions see the job, but get no alerts.
+- When you resume the owner session, its alerts come back. A fork or a new session gets a new id, so it is not the owner.
+- Restart from the job window keeps the owner.
+- A job with no `session` field (started by an older version) alerts every session.
 
 ## UI
 
@@ -41,7 +45,7 @@ Or copy this folder to `~/.pi/agent/extensions/bgjobs/` and run `/reload`.
 
 ## Limits
 
-- The registry is shared by all pi sessions. Every session shows and alerts on every job.
+- The registry is shared by all pi sessions. Every session shows every job. Only the owner session gets its alerts.
 - Jobs do not survive a reboot. Use launchd or systemd for that.
 - Log files are not rotated.
 - The click on the widget works only in fullscreen mode. The shortcut and `/bg` work in all modes.
