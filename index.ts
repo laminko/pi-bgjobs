@@ -35,6 +35,7 @@ interface Job {
 	alert?: string; // regex; matching new log lines are sent to the agent
 	wake?: boolean; // true: an alert starts a turn when the agent is idle
 	stopped?: string;
+	session?: string; // id of the pi session that started the job; only that session gets its alerts
 }
 
 function load(): Record<string, Job> {
@@ -93,7 +94,10 @@ function listText(): string {
 	const jobs = Object.values(r);
 	if (!jobs.length) return "0 jobs.";
 	return jobs
-		.map((j) => `${j.name}  ${status(j)}  pid ${j.pid}  since ${j.started}\n  cmd: ${j.command}\n  log: ${j.log}${j.alert ? `\n  alert: /${j.alert}/` : ""}`)
+		.map(
+			(j) =>
+				`${j.name}  ${status(j)}  pid ${j.pid}  since ${j.started}\n  cmd: ${j.command}\n  log: ${j.log}${j.alert ? `\n  alert: /${j.alert}/` : ""}\n  session: ${j.session ?? "any (no owner)"}`,
+		)
 		.join("\n");
 }
 const text = (t: string) => ({ content: [{ type: "text" as const, text: t }], details: {} });
@@ -101,8 +105,11 @@ const text = (t: string) => ({ content: [{ type: "text" as const, text: t }], de
 export default function bgjobs(pi: ExtensionAPI) {
 	let timer: ReturnType<typeof setInterval> | undefined;
 	const offsets = new Map<string, number>(); // log file -> bytes already read in this session
+	let me: string | undefined; // this session's id, set at session_start
+	// A job alerts only its own session. A job with no owner (started before this field) alerts every session.
+	const mine = (j: Job) => !j.session || j.session === me;
 
-	function startJob(name: string, command: string, cwd: string, alert?: string, wake = true): string {
+	function startJob(name: string, command: string, cwd: string, alert?: string, wake = true, session = me): string {
 		if (!/^[A-Za-z0-9_.-]+$/.test(name)) return `Bad name "${name}". Use letters, digits, _ . -`;
 		if (alert) {
 			try {
@@ -121,7 +128,7 @@ export default function bgjobs(pi: ExtensionAPI) {
 		child.unref();
 		fs.closeSync(fd);
 		if (!child.pid) return `Spawn failed for ${name}.`;
-		r[name] = { name, command, cwd, log, pid: child.pid, started: new Date().toISOString(), alert, wake };
+		r[name] = { name, command, cwd, log, pid: child.pid, started: new Date().toISOString(), alert, wake, session };
 		save(r);
 		offsets.set(log, fs.statSync(log).size);
 		return `Started ${name}, pid ${child.pid}. Log: ${log}`;
@@ -170,7 +177,7 @@ export default function bgjobs(pi: ExtensionAPI) {
 					const up = alive(j.pid);
 					const pre = up ? stopJob(j.name) + "\n" : "";
 					if (up) await new Promise((res) => setTimeout(res, 1500));
-					ctx.ui.notify(pre + startJob(j.name, j.command, j.cwd, j.alert, j.wake ?? true), "info");
+					ctx.ui.notify(pre + startJob(j.name, j.command, j.cwd, j.alert, j.wake ?? true, j.session), "info");
 				} else if (a.action === "remove") {
 					if (!(await ctx.ui.confirm(`Remove ${j.name} from the list?`, `The log stays: ${j.log}`))) continue;
 					const rr = load();
@@ -214,7 +221,7 @@ export default function bgjobs(pi: ExtensionAPI) {
 				if (!(await ctx.ui.confirm(`${act} ${j.name}?`, `cwd ${j.cwd}\n${j.command}`))) return;
 				const a = up ? stopJob(j.name) + "\n" : "";
 				if (up) await new Promise((res) => setTimeout(res, 1500));
-				ctx.ui.notify(a + startJob(j.name, j.command, j.cwd, j.alert, j.wake ?? true), "info");
+				ctx.ui.notify(a + startJob(j.name, j.command, j.cwd, j.alert, j.wake ?? true, j.session), "info");
 			} else if (act === "Remove from list") {
 				const rr = load();
 				delete rr[j.name];
@@ -239,6 +246,9 @@ export default function bgjobs(pi: ExtensionAPI) {
 				running++;
 				names.push(j.name);
 			}
+			// Another session's job: do not read its log, do not alert, do not mark its exit.
+			// The owner marks the exit, so the owner still gets the exit alert later.
+			if (!mine(j)) continue;
 			let size: number;
 			try {
 				size = fs.statSync(j.log).size;
@@ -301,6 +311,7 @@ export default function bgjobs(pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_e, ctx) => {
 		if (timer) clearInterval(timer);
+		me = ctx.sessionManager.getSessionId();
 		for (const j of Object.values(load())) {
 			try {
 				offsets.set(j.log, fs.statSync(j.log).size);
@@ -324,7 +335,7 @@ export default function bgjobs(pi: ExtensionAPI) {
 		name: "bg_start",
 		label: "Start background job",
 		description:
-			"Start a shell command as a detached background job. It keeps running after the pi session ends. Output goes to ~/.pi/agent/bgjobs/<name>.log. New log lines that match `alert` (a JS regex) are sent to the agent as a message while a session is open.",
+			"Start a shell command as a detached background job. It keeps running after the pi session ends. Output goes to ~/.pi/agent/bgjobs/<name>.log. New log lines that match `alert` (a JS regex) are sent to the agent of this session only, while it is open.",
 		promptSnippet: "Start a long-running shell command (monitor, watcher, loop) as a detached background job with log alerts",
 		promptGuidelines: [
 			"Use bg_start for monitors and loops that must run for hours, not bash with nohup or &.",
